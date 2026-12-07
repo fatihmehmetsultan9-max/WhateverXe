@@ -1,0 +1,200 @@
+--- a/WhateverXe/kern_vbt.hpp
++++ b/WhateverXe/kern_vbt.hpp
+@@ -143,7 +143,7 @@
+ }
+ // Optional panel facts must never weaken General Definitions admission or
+ // make an unrelated malformed firmware tail reject usable connector facts.
+-inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle) {
++inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle,bool retainFirmwarePWM=false) {
+     const uint8_t *options=nullptr,*edp=nullptr,*power=nullptr,*backlight=nullptr;
+     size_t optionsSize=0,edpSize=0,powerSize=0,backlightSize=0,ptrSize=0,dataSize=0;
+     const uint8_t *ptr=nullptr,*data=nullptr;bool identityDuplicate=false;
+@@ -181,6 +181,9 @@
+     // the same equivalence rule; UINT32_MAX reports that no index was selected.
+     uint16_t candidates=requested<16?uint16_t(1U<<requested):
+         identityDuplicate?0:panelMatches(b,ptr,ptrSize,data,dataSize,identity);
++    // G770 opt-in: only missing identity, never override an explicit or
++    // matched profile. All other consumed facts must still agree.
++    const bool retainPWM=retainFirmwarePWM && requested==0xff && !identity && !identityDuplicate && !candidates;
+     if(!candidates)candidates=0xffff;
+     bool found=false;unsigned count=0;
+     for(unsigned type=0;type<16;++type)if(candidates&(1U<<type)) {
+@@ -196,6 +199,13 @@
+             p.backlightType=backlight[113+type]&15;
+             p.controller=backlight[113+type]>>4;p.backlightValid=true;
+         }
++        if(retainPWM) {
++            // A zero fallback frequency means the existing hardware period
++            // must be valid. PanelPWM::select rejects a missing period.
++            if(!p.backlightValid || !p.pwmPresent || p.backlightType!=2 ||
++               p.controller || !p.pwmHz){ports.panel={};return;}
++            p.pwmHz=0;
++        }
+         if(found && !samePanelFacts(ports.panel,p)){ports.panel={};return;}
+         ports.panel=p;found=true;++count;
+     }
+@@ -214,7 +224,7 @@
+     }
+     return PortCount;
+ }
+-inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr) {
++inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr,bool retainFirmwarePWM=false) {
+     Ports r;
+     if(!data || !length)return r;
+     if(displayAdapter(family)==DisplayAdapter::Unknown){r.status=Status::Platform;return r;}
+@@ -269,7 +279,7 @@
+         r.present|=1U<<d;
+         if(!q.fixedTMDS())r.ambiguous|=1U<<d;
+     }
+-    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle);return r;
++    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle,retainFirmwarePWM && family==Family::AlderLakeP);return r;
+ }
+ // OpRegion acquisition descriptor, kept pure for malformed/overflow testing.
+ struct Region {uint64_t address {};uint32_t bytes {},inlineBytes {};bool valid {};};
+--- a/WhateverXe/kern_firmware.cpp
++++ b/WhateverXe/kern_firmware.cpp
+@@ -1,5 +1,6 @@
+ #include "kern_xe.hpp"
+ #include "kern_dsi_math.hpp"
++#include "kern_xelp_panel_power.hpp"
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ 
+@@ -36,19 +37,36 @@
+                 pci->setProperty("TGLASLS",asls,32);
+                 publishBytes(pci,"TGLOpRegion",bytes,8192);
+                 const auto identity=XELP::VBT::panelEDID(bytes,8192);
++                const bool g770PWM=profile.family==XELP::Family::AlderLakeP &&
++                    profile.identity==0x46268086U && profile.revision==0x0c &&
++                    checkKernelArgument("-wex-g770-pwm") &&
++                    pci->configRead32(0x2c)==0x1384152dU;
++                const auto parseVBT=[&](const void *data,size_t length) {
++                    auto parsed=XELP::VBT::parse(data,length,profile.family,identity);
++                    if(g770PWM && parsed.valid() && !parsed.panel.valid && !identity) {
++                        const auto trial=XELP::VBT::parse(data,length,profile.family,identity,true);
++                        if(trial.panel.valid && trial.panel.ddi==0 && trial.panel.pwmHz==0 &&
++                           XELP::PanelPower::nativePPS0(trial,profile.family,true)) {
++                            parsed=trial;
++                            const uint32_t marker[]={1,trial.panel.ddi,trial.panel.pwmHz};
++                            publishBytes(pci,"WEXG770RetainPWM",marker,sizeof(marker));
++                        }
++                    }
++                    return parsed;
++                };
+                 if(region.address) {
+                     auto vbtMemory=IOMemoryDescriptor::withPhysicalAddress(region.address,region.bytes,kIODirectionIn);
+                     auto vbtMap=vbtMemory ? vbtMemory->map(kIOMapReadOnly) : nullptr;
+                     if(vbtMap && vbtMap->getVirtualAddress() && vbtMap->getLength()>=region.bytes) {
+                         const auto data=reinterpret_cast<const void *>(vbtMap->getVirtualAddress());
+-                        firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity);
++                        firmwarePorts=parseVBT(data,region.bytes);
+                         if(firmwarePorts.valid()){source=2;publishBytes(pci,"TGLVBT",data,firmwarePorts.bytes);}
+                     }
+                     if(vbtMap)vbtMap->release();
+                     if(vbtMemory)vbtMemory->release();
+                 }
+                 if(!firmwarePorts.valid()) {
+-                    const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,profile.family,identity);
++                    const auto embedded=parseVBT(bytes+0x400,region.inlineBytes);
+                     if(embedded.valid()) {
+                         firmwarePorts=embedded;source=1;
+                         publishBytes(pci,"TGLVBT",bytes+0x400,firmwarePorts.bytes);
+--- a/tests/firmware_panel_identity.cpp
++++ b/tests/firmware_panel_identity.cpp
+@@ -1,6 +1,7 @@
+ #include "kern_vbt.hpp"
+ #include "kern_display13_firmware.hpp"
+ #include "kern_alderlake_s.hpp"
++#include "kern_display13_panel.hpp"
+ #include "firmware_panel_fixture.hpp"
+ #include <cassert>
+ #include <cstdio>
+@@ -55,5 +56,32 @@
+   if(ptr)for(unsigned off:{0U,1U,3U,6U,7U,9U,10U,144U}){bad=f;bad.vbt[f.ptr+off]^=1;assert(!parseInput(bad).panel.valid);}
+   for(size_t n=0;n<f.vbt.size();++n)assert(!parse(f.vbt.data(),n,Family::AlderLakeP).valid());
+  }
++ // G770: ambiguous profiles differ only in fallback PWM frequency.
++ {
++  PanelFixture::Input f;
++  for(unsigned n=0;n<16;++n){
++   memcpy(f.vbt.data()+f.edp+10*n,f.vbt.data()+f.edp,10);
++   PanelFixture::w16(f.vbt,f.backlight+2+6*n,n<8?200:1000);
++  }
++  auto parseG=[&](bool enabled,Family family=Family::AlderLakeP,const uint8_t *id=nullptr){
++   return parse(f.vbt.data(),f.vbt.size(),family,id,enabled);
++  };
++  assert(!parseG(false).panel.valid);
++  const auto p=parseG(true);
++  assert(p.panel.valid && p.panel.type==UINT32_MAX && p.panel.ddi==0 && !p.panel.pwmHz);
++  assert(display13Fixed(p,0x7b,Family::AlderLakeP).panel==1);
++  struct IO {uint32_t period;uint32_t read(uint32_t r){return r==0xc8254?period:0;}} io{24000};
++  Display13Panel::State panel;assert(panel.capture(io,p.panel) && panel.pwm.period==24000);
++  io.period=0;Display13Panel::State absent;assert(!absent.capture(io,p.panel));
++  io.period=UINT32_MAX;Display13Panel::State invalid;assert(!invalid.capture(io,p.panel));
++  assert(!parseG(true,Family::RaptorLakeP).panel.valid);
++  auto explicitProfile=f;f.vbt[f.options]=2;assert(parseG(true).panel.pwmHz==200);f=explicitProfile;
++  auto matched=parseG(true,Family::AlderLakeP,panelEDID(f.op.data(),f.op.size()));
++  assert(matched.panel.valid && matched.panel.type==9 && matched.panel.pwmHz==1000);
++  f.vbt[f.edp+10]^=1;assert(!parseG(true).panel.valid);f=explicitProfile;
++  f.vbt[f.backlight+1+6]^=4;assert(!parseG(true).panel.valid);f=explicitProfile;
++  f.vbt[f.backlight+1+6]=0;assert(!parseG(true).panel.valid);f=explicitProfile;
++  PanelFixture::w16(f.vbt,f.backlight+2+6,0);assert(!parseG(true).panel.valid);
++ }
+  puts("PASS automatic EDID panel identity, explicit/generated pointers, equivalent facts, duplicate records and PPS/wiring consumers");
+ }
+--- a/tests/firmware_readout.py
++++ b/tests/firmware_readout.py
+@@ -19,8 +19,8 @@
+ #include "kern_display13_panel.hpp"
+ #include "kern_alderlake_s.hpp"
+ #include "firmware_panel_fixture.hpp"
+-bool auditEnabled=false;
+-bool checkKernelArgument(const char *arg){assert(!strcmp(arg,"-wex-dsi-audit"));return auditEnabled;}
++bool auditEnabled=false,g770Enabled=false;
++bool checkKernelArgument(const char *arg){if(!strcmp(arg,"-wex-g770-pwm"))return g770Enabled;assert(!strcmp(arg,"-wex-dsi-audit"));return auditEnabled;}
+ #define OSDynamicCast(type,ptr) (ptr)
+ constexpr unsigned kIODirectionIn=1,kIOMapReadOnly=2;
+ struct OSData {
+@@ -37,8 +37,8 @@
+   return new IOMemoryDescriptor{address==0x100000?&opregion:&externalVBT};}
+  Map *map(unsigned){return mapAvailable?new Map{storage}:nullptr;}void release(){delete this;}
+ };
+-struct IOPCIDevice {unsigned reads=0,publications=0;uint32_t asls=0;uint64_t id=1;
+- uint32_t configRead32(unsigned off){assert(off==0xfc);++reads;return asls;}
++struct IOPCIDevice {unsigned reads=0,publications=0;uint32_t asls=0,subsystem=0;uint64_t id=1;
++ uint32_t configRead32(unsigned off){if(off==0x2c)return subsystem;assert(off==0xfc);++reads;return asls;}
+  uint64_t getRegistryEntryID(){return id;}
+  std::map<std::string,OSData> properties;
+  OSData *getProperty(const char *key){auto i=properties.find(key);return i==properties.end()?nullptr:&i->second;}
+@@ -124,6 +124,21 @@
+ }
+ int main(int argc,char **argv){
+  snapshotLifetime();automaticPanel();
++ for(unsigned kind=0;kind<5;++kind){
++  PanelFixture::Input f;
++  for(unsigned n=0;n<16;++n){
++   memcpy(f.vbt.data()+f.edp+10*n,f.vbt.data()+f.edp,10);
++   PanelFixture::w16(f.vbt,f.backlight+2+6*n,n<8?200:1000);
++  }
++  f.finish();f.op[0x1c00]=0;opregion=f.op;
++  XE x;IOPCIDevice pci;pci.asls=0x100000;pci.subsystem=kind==2?0:0x1384152d;
++  g770Enabled=kind!=1;
++  x.xeProfile=XELP::identify(kind==3?0x46a68086:0x46268086,kind==4?1:12);
++  x.xelpReadFirmware(&pci);
++  assert(x.firmwarePorts.valid() && x.firmwarePorts.panel.valid==(kind==0));
++  assert(bool(pci.getProperty("WEXG770RetainPWM"))==(kind==0));
++ }
++ g770Enabled=false;
+ 
+  for(unsigned kind=0;kind<5;++kind){XE x;IOPCIDevice pci;
+   x.xeProfile=kind==0?XELP::identify(0x46a68086,12,0x9a498086):kind==1?XELP::identify(0x46a68086,12):kind==2?XELP::identify(0x9a498086,1):kind==3?XELP::identify(0x46d18086,0):XELP::identify(0x4c8a8086,0);
+--- a/tests/fixtures/boot_argument_names.json
++++ b/tests/fixtures/boot_argument_names.json
+@@ -150,5 +150,6 @@
+   "-wex-display13-offline": [],
+   "-wex-dsi-hdmi-test": [],
+   "-wex-dsi-power-test": [],
+-  "-wex-no-edp": []
++  "-wex-no-edp": [],
++  "-wex-g770-pwm": []
+ }
