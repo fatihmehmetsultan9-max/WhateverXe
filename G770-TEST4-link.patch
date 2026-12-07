@@ -83,7 +83,7 @@ index 3432f3a..34261ca 100644
 --- a/tests/display13_boot_handoff.py
 +++ b/tests/display13_boot_handoff.py
 @@ -40,6 +40,7 @@ void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
- void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); }
+ void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); --lock->depth; }
  void *current_thread() { static int thread; return &thread; }
  void IODelay(unsigned us) { assert(us==8); }
 +bool checkKernelArgument(const char *) { return false; }
