@@ -80,7 +80,7 @@ index 992312d..e9c27eb 100644
 +   const auto r=G770RateTrain::configure(request,
 +      [&](uint32_t reg,void *bytes,uint32_t count){return !wrapDisplay13ReadAUX(port,reg,bytes,count);},
 +      [&](uint32_t reg,void *bytes,uint32_t count){return !native(reg,bytes,count);});
-+   const uint32_t record[]={1,request[0],request[1],r.rateKHz,r.index,static_cast<uint32_t>(r.status)};
++   uint32_t record[]={1,request[0],request[1],r.rateKHz,r.index,static_cast<uint32_t>(r.status)};
 +   IORegistryEntry::getRegistryRoot()->setProperty("WEXG770RateTraining",record,sizeof(record));
 +   if(r.status!=G770RateTrain::Status::NotApplicable)
 +    return r.status==G770RateTrain::Status::Complete ? 0 : kIOReturnNotReady;
@@ -101,7 +101,7 @@ index c64106d..1ac3f00 100644
 -base=base.replace('struct XE {','struct XE {\n'+extra)
 +base=base.replace('struct XE {','struct XE {\n uintptr_t display13DPImage=0;\n'+extra)
 +base='#include "kern_g770_rate_train.hpp"\n'+base
-+base=base.replace('struct XE {','bool checkKernelArgument(const char *){return false;}\nstruct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;} void setProperty(const char *,const void *,unsigned){}};\nstruct XE {')
++base=base.replace('struct XE {','bool checkKernelArgument(const char *){return false;}\nstruct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;} void setProperty(const char *,void *,unsigned){}};\nstruct XE {')
  code=base+(r/'tests/display13_aux_fixture.cpp').read_text()
  assert 'c.bridge.suspend(io)' in s
  engine=s[s.index('void XE::wrapAlderLakeNEngineDisable('):s.index('void XE::wrapAlderLakeNPowerOverride(')]
