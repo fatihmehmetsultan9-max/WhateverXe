@@ -1,0 +1,84 @@
+name: G770 TEST4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - name: Get patch from this fork
+        uses: actions/checkout@v4
+        with:
+          path: input
+          persist-credentials: false
+      - name: Get exact upstream 0.8.7 source
+        uses: actions/checkout@v4
+        with:
+          repository: b00t0x/WhateverXe
+          ref: 9092eb48c4865df1136d5f472339ae5c8c735e5c
+          path: source
+          persist-credentials: false
+      - name: Verify and apply G770 patch
+        run: |
+          echo 'e8727986da872a996a37fb8708c919db95e6a9954c047bf09f084213085b08ef  ../input/G770-TEST1.patch' | shasum -a 256 -c -
+          git apply --check ../input/G770-TEST1.patch
+          git apply ../input/G770-TEST1.patch
+          echo 'b85451a0efdf76f247a0bc33a6cad15597a797c8fe894512dbbda7bec1362b95  ../input/G770-TEST4-link.patch' | shasum -a 256 -c -
+          git apply --check ../input/G770-TEST4-link.patch
+          git apply ../input/G770-TEST4-link.patch
+          git diff --stat
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: source/MacKernelSDK
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          ref: 1.7.2
+          path: source/build/dependencies/Lilu
+          persist-credentials: false
+      - name: Prepare Lilu development files
+        run: |
+          mkdir -p Lilu.kext/Contents/Resources
+          ln -s "$GITHUB_WORKSPACE/source/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+          ln -s "$GITHUB_WORKSPACE/source/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+      - name: CPU tests
+        run: python3 tools/test.py
+      - name: Build DEBUG
+        run: python3 tools/build.py --output build/DEBUG
+      - name: Build RELEASE
+        run: python3 tools/build.py --release --output build/RELEASE
+      - name: Package
+        run: |
+          python3 tools/package.py --build build/DEBUG --configuration DEBUG
+          python3 tools/package.py --build build/RELEASE --configuration RELEASE
+          cd build/dist
+          for f in WhateverXe-*.zip; do mv "$f" "${f%.zip}-G770-TEST4.zip"; done
+          shasum -a 256 *.zip > SHA256SUMS
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-G770-TEST4
+          path: source/build/dist/*
+          if-no-files-found: error
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: G770-TEST4-test-results
+          path: |
+            source/build/tests/**/test.log
+            source/build/tests/**/results.json
+          if-no-files-found: ignore
+          retention-days: 14
