@@ -1,0 +1,150 @@
+diff --git a/WhateverXe/kern_display13_handoff.hpp b/WhateverXe/kern_display13_handoff.hpp
+index 3564624..7dafe38 100644
+--- a/WhateverXe/kern_display13_handoff.hpp
++++ b/WhateverXe/kern_display13_handoff.hpp
+@@ -79,9 +79,9 @@ template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsign
+ struct Receiver {
+     uint32_t symbolKHz {};
+     unsigned lanes {};
+-    bool enhanced {}, alternateReset {};
++    bool enhanced {}, alternateReset {}, g770Table {};
+ };
+-template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink) {
++template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink,uint32_t g770SourceKHz=0) {
+     uint8_t config[3] {},status[3] {},compression=0;
+     if(!read(0x100,config,sizeof(config)) || !read(0x202,status,sizeof(status)) ||
+        (config[1]&31)!=lanes || (config[2]&0x2f) || !(status[2]&1))return false;
+@@ -97,14 +97,28 @@ template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver
+     uint8_t panelConfig=0;
+     if(panel && !read(0x10a,&panelConfig,1))return false;
+     uint32_t rate=config[0]*27000U;
+-    if(!rate && panel) {
++    // G770: the trained eDP sink advertises no legacy maximum rate,
++    // yet retains LINK_BW_SET=HBR2 while LINK_RATE_SET selects 324 MHz.
++    // Only consider the table for the observed, opt-in Display13 handoff.
++    // Never infer a rate from the source alone or bypass stream validation.
++    bool g770Table=false;
++    if(panel && g770SourceKHz==324000 && config[0]==20 && revision==0x13) {
++        uint8_t maxLegacy=0,edpRevision=0;
++        if(!read(0x001,&maxLegacy,1))return false;
++        if(!maxLegacy) {
++            if(!read(0x700,&edpRevision,1) || edpRevision!=3)return false;
++            g770Table=true;
++        }
++    }
++    if((!rate && panel) || g770Table) {
+         uint8_t index=0,entry[2] {};
+         if(!read(0x115,&index,1) || index>7 || !read(0x10+2*index,entry,2))return false;
+         // DPCD table units are 200 kbit/s, or 20 kHz at 10 bits/symbol.
+         rate=(uint32_t(entry[1])<<8|entry[0])*20;
++        if(g770Table && rate!=g770SourceKHz)return false;
+     } else if(config[0]!=6 && config[0]!=10 && config[0]!=12 && config[0]!=20 && config[0]!=30)return false;
+     if(!rate || rate>810000)return false;
+-    sink={rate,lanes,bool(config[1]&0x80),bool(panelConfig&1)};
++    sink={rate,lanes,bool(config[1]&0x80),bool(panelConfig&1),g770Table};
+     return true;
+ }
+ 
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index f3988c2..c70b738 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -7435,12 +7435,14 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
+     uint32_t proposed[0xf0/4];
+     memcpy(proposed,params,sizeof(proposed));
+     const auto wanted=proposed[1];
+-    const bool trained=source && receiver(read,before.lanes(),panel,sink);
++    const auto g770SourceKHz=panel && ddi==0 && checkKernelArgument("-wex-g770-pwm") ? before.symbolKHz : 0U;
++    const bool trained=source && receiver(read,before.lanes(),panel,sink,g770SourceKHz);
+     const bool compatible=trained && normalize(before,sink,timing,proposed);
+     // Preserve native forced-update, color/SDP and scaler decisions.
+     const bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
+-    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
+-        sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
++    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed,g770SourceKHz) &&
++        sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset &&
++        sink.g770Table==confirmed.g770Table;
+     IOLockLock(c.lock);
+     const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+         !memcmp(&before,&after,sizeof(before));
+@@ -7461,6 +7463,10 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
+     uint32_t record[]={1,ddi,source,trained,compatible,partial,keep,before.symbolKHz,
+         sink.symbolKHz,before.lanes(),((wanted>>1)&7)+1};
+     IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkDecision",record,sizeof(record));
++    if(g770SourceKHz) {
++        uint32_t tableRecord[]={1,g770SourceKHz,sink.symbolKHz,sink.g770Table,confirmed.g770Table,stable,keep};
++        IORegistryEntry::getRegistryRoot()->setProperty("WEXG770LinkTable",tableRecord,sizeof(tableRecord));
++    }
+     return !keep;
+ }
+ 
+diff --git a/tests/display13_boot_handoff.py b/tests/display13_boot_handoff.py
+index 3432f3a..34261ca 100644
+--- a/tests/display13_boot_handoff.py
++++ b/tests/display13_boot_handoff.py
+@@ -40,6 +40,7 @@ void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
+ void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); }
+ void *current_thread() { static int thread; return &thread; }
+ void IODelay(unsigned us) { assert(us==8); }
++bool checkKernelArgument(const char *) { return false; }
+ '''+base
+ base=base.replace('return regs.at(reg);','return regs[reg];')
+ base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSizes;\nstruct OSObject {').replace(
+diff --git a/tests/g770_link_table.cpp b/tests/g770_link_table.cpp
+new file mode 100644
+index 0000000..da756e8
+--- /dev/null
++++ b/tests/g770_link_table.cpp
+@@ -0,0 +1,52 @@
++#include "kern_display13_handoff.hpp"
++#include <cassert>
++#include <cstdio>
++#include <map>
++#include <vector>
++using namespace Display13Handoff;
++struct Panel {
++    std::map<unsigned,uint8_t> bytes;
++    unsigned fail=UINT32_MAX;
++    std::vector<unsigned> reads;
++    Panel() {
++        const uint8_t caps[]={0x13,0x00,0xc4,0xc1,0,0,1,0xc0,2,0,0,0,0,0x0b,0,0};
++        const uint8_t rates[]={0xa4,0x1f,0x30,0x2a,0x76,0x2f,0xbc,0x34,0x48,0x3f,0x60,0x54,0x78,0x69,0,0};
++        for(unsigned i=0;i<16;++i){bytes[i]=caps[i];bytes[0x10+i]=rates[i];}
++        bytes[0x100]=0x14;bytes[0x101]=0x84;bytes[0x102]=0;
++        bytes[0x10a]=0;bytes[0x115]=4;bytes[0x202]=0x77;bytes[0x203]=0x77;bytes[0x204]=0x81;bytes[0x700]=3;
++    }
++    bool read(unsigned reg,void *out,unsigned n) {
++        reads.push_back(reg);
++        auto b=static_cast<uint8_t *>(out);
++        for(unsigned i=0;i<n;++i){if(reg+i==fail || !bytes.count(reg+i))return false;b[i]=bytes.at(reg+i);}
++        return true;
++    }
++    bool get(Receiver &sink,unsigned source=324000,bool panel=true) {
++        return receiver([&](unsigned r,void *out,unsigned n){return read(r,out,n);},4,panel,sink,source);
++    }
++};
++int main() {
++    Receiver sink{};
++    Panel p;
++    assert(p.get(sink,0) && sink.symbolKHz==540000 && !sink.g770Table);
++    assert(p.get(sink) && sink.symbolKHz==324000 && sink.lanes==4 && sink.enhanced && sink.g770Table);
++    assert(p.get(sink,270000) && sink.symbolKHz==540000 && !sink.g770Table);
++    assert(p.get(sink,324000,false) && sink.symbolKHz==540000 && !sink.g770Table);
++    p.bytes[1]=0x14;
++    assert(p.get(sink) && sink.symbolKHz==540000 && !sink.g770Table);
++    p=Panel{};p.bytes[0x100]=0;
++    assert(p.get(sink,0) && sink.symbolKHz==324000 && !sink.g770Table);
++    for(unsigned bad:{0x001U,0x700U,0x115U,0x18U,0x19U,0x202U}) {
++        p=Panel{};p.fail=bad;assert(!p.get(sink));
++    }
++    for(unsigned index:{0U,3U,5U,6U,7U,8U,255U}) {
++        p=Panel{};p.bytes[0x115]=index;assert(!p.get(sink));
++    }
++    p=Panel{};p.bytes[0x700]=2;assert(!p.get(sink));
++    p=Panel{};p.bytes[0x101]=0x82;assert(!p.get(sink));
++    p=Panel{};p.bytes[0x203]=0x76;assert(!p.get(sink));
++    p=Panel{};p.bytes[0x204]=0x80;assert(!p.get(sink));
++    p=Panel{};p.bytes[0x102]=1;assert(!p.get(sink));
++    p=Panel{};p.bytes[0x18]=0;p.bytes[0x19]=0;assert(!p.get(sink));
++    puts("G770 DPCD table: opt-in, legacy, invalid read/index/rate and training guards passed");
++}
